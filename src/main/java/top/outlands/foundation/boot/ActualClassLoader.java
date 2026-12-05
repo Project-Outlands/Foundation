@@ -240,11 +240,26 @@ public class ActualClassLoader extends URLClassLoader {
                     manifest = jarInfo.manifest;
                     if (manifest != null) {
                         final JarFile jarFile = jarInfo.jarFile;
-                        final JarEntry entry = jarFile.getJarEntry(fileName);
+                        final String entryName = ((JarURLConnection) classFile.openConnection()).getEntryName();
+                        final JarEntry entry = jarFile.getJarEntry(entryName);
 
                         pkg = getDefinedPackage(packageName);
-                        getClassBytes(untransformedName);
-                        signers = entry == null ? null : entry.getCodeSigners();
+                        final byte[] classBytes = getClassBytes(untransformedName);
+                        if (entry != null) {
+                            signers = entry.getCodeSigners();
+                            if (signers == null && !manifest.getEntries().isEmpty()) {
+                                // A prior indexed read may have filled the byte cache via a different JarFile.
+                                // Reading this handle to EOF lets its verifier populate the entry signers.
+                                final byte[] verifiedBytes;
+                                try (InputStream in = jarFile.getInputStream(entry)) {
+                                    verifiedBytes = in.readAllBytes();
+                                }
+                                signers = entry.getCodeSigners();
+                                if (signers != null && !Arrays.equals(classBytes, verifiedBytes)) {
+                                    throw new SecurityException("Class bytes differ from signed entry " + entryName);
+                                }
+                            }
+                        }
                         if (pkg == null) {
                             try {
                                 definePackage(packageName, manifest, jarInfo.jarUrl);
@@ -464,6 +479,14 @@ public class ActualClassLoader extends URLClassLoader {
         if (failure != null) throw failure;
     }
 
+    /**
+     * @return the first classpath position the index cannot model, or -1 when it can model all of them; see
+     *         {@link ClassPathIndex#unknownFrom()}, which this reports for the manifest
+     */
+    public int classPathUnknownFrom() {
+        return classPathIndex.unknownFrom();
+    }
+
     /** A jar of the classpath, with its manifest kept strongly referenced. */
     private record JarInfo(JarFile jarFile, Manifest manifest, URL jarUrl) {
     }
@@ -621,12 +644,6 @@ public class ActualClassLoader extends URLClassLoader {
         return name.indexOf('/') < 0 ? name : name.replace('/', '.');
     }
 
-    private URL classResource(String key) {
-        final ClassFileLookup lookup = classFileLookup.get();
-        if (lookup != null && lookup.name.equals(key)) return lookup.resource;
-        return findClassFile(key.replace('.', '/').concat(".class"));
-    }
-
     public byte[] getClassBytes(String name) throws IOException {
         final String key = cacheKey(name);
         if (negativeResourceCache.contains(key)) {
@@ -647,22 +664,13 @@ public class ActualClassLoader extends URLClassLoader {
             }
         }
 
-        InputStream classStream = null;
-        try {
-            final URL classResource = classResource(key);
-
-            if (classResource == null) {
-                negativeResourceCache.add(key);
-                return null;
-            }
-            classStream = openClassStream(classResource);
-
-            final byte[] data = readFully(classStream);
+        final byte[] data = readClassBytes(key);
+        if (data == null) {
+            negativeResourceCache.add(key);
+        } else {
             resourceCache.put(key, data);
-            return data;
-        } finally {
-            closeSilently(classStream);
         }
+        return data;
     }
 
     public byte[] testGetClassBytes(String name) throws IOException {
@@ -682,18 +690,27 @@ public class ActualClassLoader extends URLClassLoader {
             }
         }
 
-        InputStream classStream = null;
+        return readClassBytes(key);
+    }
+
+    private byte[] readClassBytes(String key) throws IOException {
+        final ClassFileLookup lookup = classFileLookup.get();
+        final URL resource;
+        if (lookup != null && lookup.name.equals(key)) {
+            // Use the same resource that supplied the package and code source.
+            resource = lookup.resource;
+        } else {
+            final String path = key.replace('.', '/').concat(".class");
+            final Object indexed = classPathIndex.read(path);
+            if (indexed != ClassPathIndex.UNKNOWN) return (byte[]) indexed;
+            resource = findClassFile(path);
+        }
+        if (resource == null) return null;
+        final InputStream stream = openClassStream(resource);
         try {
-            final URL classResource = classResource(key);
-
-            if (classResource == null) {
-                return null;
-            }
-            classStream = openClassStream(classResource);
-
-            return readFully(classStream);
+            return readFully(stream);
         } finally {
-            closeSilently(classStream);
+            closeSilently(stream);
         }
     }
 

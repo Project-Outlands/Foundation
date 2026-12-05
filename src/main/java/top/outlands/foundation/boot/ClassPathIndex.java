@@ -3,13 +3,13 @@ package top.outlands.foundation.boot;
 import java.io.File;
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
-import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -20,8 +20,6 @@ import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 /**
  * Maps a package directory to the classpath entries containing it, so finding a class file probes only
@@ -40,6 +38,9 @@ public final class ClassPathIndex implements Closeable {
 
     private sealed interface Source permits JarSource, DirSource {
         URL find(String path);
+
+        /** @return the file contents, or null when this source has no such file */
+        byte[] read(String path) throws IOException;
     }
 
     private final List<Source> sources = new ArrayList<>();
@@ -52,8 +53,15 @@ public final class ClassPathIndex implements Closeable {
     /** First position whose contribution is unknown; MAX_VALUE while the whole order is known. */
     private int barrier = Integer.MAX_VALUE;
     private boolean closed;
+    /** Where the archives come from; the class loader shares one set for the whole process. */
+    private final ArchiveSet archives;
 
     public ClassPathIndex(URL[] urls) {
+        this(urls, ArchiveSet.classPath());
+    }
+
+    public ClassPathIndex(URL[] urls, ArchiveSet archives) {
+        this.archives = archives;
         synchronized (this) {
             for (URL url : urls) {
                 addLocked(url);
@@ -73,9 +81,48 @@ public final class ClassPathIndex implements Closeable {
     }
 
     /**
+     * @return the first classpath position whose contribution the index cannot predict, or -1 when the whole order
+     *         is known; a searcher past that position has to fall back to the regular resource lookup
+     */
+    public synchronized int unknownFrom() {
+        return barrier == Integer.MAX_VALUE ? -1 : barrier;
+    }
+
+    /**
      * @return the URL findResource would return, null if it would return null, or {@link #UNKNOWN}
      */
     public synchronized Object lookup(String path) {
+        return search(path, Source::find);
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        // The ArchiveSet owns the JarFiles and may serve other loaders.
+        sources.clear();
+        packages.clear();
+        directories = NO_POSITIONS;
+        placed.clear();
+    }
+
+    /**
+     * Reads a class file from the entry {@link #lookup(String)} would have found, without building a
+     * {@code jar:} URL and without a {@link java.net.JarURLConnection}. Same search order, same answers.
+     *
+     * @return the bytes, null when no entry has the file, or {@link #UNKNOWN} when the caller has to use
+     *         {@code findResource(path)}
+     */
+    public synchronized Object read(String path) throws IOException {
+        return search(path, Source::read);
+    }
+
+    @FunctionalInterface
+    private interface Probe<E extends Exception> {
+        Object at(Source source, String path) throws E;
+    }
+
+    private <E extends Exception> Object search(String path, Probe<E> probe) throws E {
         if (closed) return UNKNOWN;
         if (barrier == 0 || !isPlain(path)) {
             // the JDK percent-encodes the URL; not worth reproducing for class files
@@ -96,34 +143,12 @@ public final class ClassPathIndex implements Closeable {
             if (position >= barrier) {
                 return UNKNOWN;
             }
-            final URL url = sources.get(position).find(path);
-            if (url != null) {
-                return url;
+            final Object result = probe.at(sources.get(position), path);
+            if (result != null) {
+                return result;
             }
         }
         return barrier == Integer.MAX_VALUE ? null : UNKNOWN;
-    }
-
-    @Override
-    public synchronized void close() throws IOException {
-        if (closed) return;
-        closed = true;
-        IOException failure = null;
-        for (Source source : sources) {
-            if (source instanceof JarSource jar) {
-                try {
-                    jar.file.close();
-                } catch (IOException error) {
-                    if (failure == null) failure = error;
-                    else failure.addSuppressed(error);
-                }
-            }
-        }
-        sources.clear();
-        packages.clear();
-        directories = NO_POSITIONS;
-        placed.clear();
-        if (failure != null) throw failure;
     }
 
     private void addLocked(URL url) {
@@ -189,16 +214,16 @@ public final class ClassPathIndex implements Closeable {
         if (!file.isFile()) {
             return null; // the JDK skips classpath entries it cannot open
         }
-        final JarFile jarFile;
+        // one handle per archive for the whole process: whoever needs the same jar again gets this one
+        final ArchiveIndex index;
         try {
-            jarFile = new JarFile(file, false, ZipFile.OPEN_READ, JarFile.runtimeVersion());
+            index = archives.open(file.toPath());
         } catch (IOException | RuntimeException e) {
             return null;
         }
         try {
-            return new JarSource(url, new URL("jar", "", -1, url.toExternalForm() + "!/"), jarFile);
+            return new JarSource(url, new URL("jar", "", -1, url.toExternalForm() + "!/"), index.jarFile(), index);
         } catch (MalformedURLException e) {
-            closeSilently(jarFile);
             return null;
         }
     }
@@ -251,66 +276,45 @@ public final class ClassPathIndex implements Closeable {
                 return null;
             }
         }
+
+        @Override
+        public byte[] read(String path) throws IOException {
+            final File file = new File(dir, path);
+            return file.isFile() ? Files.readAllBytes(file.toPath()) : null;
+        }
+
     }
 
     /**
      * @param source  Jar URL, which Class-Path entries are resolved against. 
-     * @param base  {@code jar:...!/} URL, which resources are resolved against.  */
-    private record JarSource(URL source, URL base, JarFile file) implements Source {
+     * @param base  {@code jar:...!/} URL, which resources are resolved against.  
+     * @param index  the entries of {@code file}, which is what a lookup and a read consult  */
+    private record JarSource(URL source, URL base, JarFile file, ArchiveIndex index) implements Source {
 
         @Override
         public URL find(String path) {
-            final ZipEntry entry = file.getEntry(path);
+            final JarEntry entry = index.find(path);
             if (entry == null) {
                 return null;
             }
             // a multi-release jar serves the copy the runtime version selects
-            final String realName = entry instanceof JarEntry jarEntry ? jarEntry.getRealName() : null;
             try {
-                return new URL(base, realName == null ? path : realName);
+                return new URL(base, ArchiveIndex.realName(entry));
             } catch (MalformedURLException e) {
                 return null;
             }
         }
 
+        @Override
+        public byte[] read(String path) throws IOException {
+            return index.read(index.find(path));
+        }
+
         private List<String> packages() {
-            final Set<String> result = new HashSet<>();
-            final Enumeration<JarEntry> entries = file.entries();
-            while (entries.hasMoreElements()) {
-                final String name = entries.nextElement().getName();
-                if (name.endsWith("/")) {
-                    continue;
-                }
-                // versioned copies are asked for under their unversioned name
-                result.add(packageOf(name));
-                result.add(packageOf(unversion(name)));
-            }
-            return new ArrayList<>(result);
-        }
-
-        private static final String VERSIONS = "META-INF/versions/";
-
-        private static String packageOf(String name) {
-            final int slash = name.lastIndexOf('/');
-            return slash < 0 ? "" : name.substring(0, slash + 1);
-        }
-
-        private static String unversion(String name) {
-            if (!name.startsWith(VERSIONS)) {
-                return name;
-            }
-            final int slash = name.indexOf('/', VERSIONS.length());
-            return slash < 0 ? name : name.substring(slash + 1);
+            return index.packages();
         }
     }
 
-    private static void closeSilently(JarFile file) {
-        try {
-            file.close();
-        } catch (IOException ignored) {
-            // nothing to do
-        }
-    }
 
     private static File toFile(URL url) {
         try {
