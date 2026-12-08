@@ -114,6 +114,8 @@ public class LaunchHandler {
                 argumentList.addAll(Arrays.asList(tweaker.getLaunchArguments()));
             }
 
+            enterMixinDefaultPhase();
+
             final String launchTarget = primaryTweaker.getLaunchTarget();
             final Class<?> clazz = Class.forName(launchTarget, false, classLoader);
 
@@ -129,5 +131,25 @@ public class LaunchHandler {
         }
     }
 
+    /**
+     * Announce the DEFAULT phase to the mixin subsystem. Every tweaker has been injected and the game
+     * has not been started, which is precisely what the phase means; only the launcher knows this
+     * moment, so it says so instead of having mixin derive it from a tweaker whose getLaunchArguments()
+     * changes global state.
+     *
+     * <p>The call is reflective because the subsystem lives in the launch class loader, not in the
+     * loader this class came from: touching {@code MixinEnvironment} here would initialise a second
+     * copy of it and answer for the wrong environment.</p>
+     */
+    private static void enterMixinDefaultPhase() {
+        try {
+            final Class<?> phaseClass = Class.forName("org.spongepowered.asm.mixin.MixinEnvironment$Phase", false, classLoader);
+            final Object defaultPhase = phaseClass.getField("DEFAULT").get(null);
+            Class.forName("org.spongepowered.asm.mixin.MixinEnvironment", true, classLoader)
+                    .getMethod("setPhase", phaseClass).invoke(null, defaultPhase);
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            LOGGER.debug("Mixin subsystem is not present, no phase to enter", ex);
+        }
+    }
 
 }
