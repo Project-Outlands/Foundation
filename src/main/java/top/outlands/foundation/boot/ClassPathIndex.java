@@ -1,6 +1,7 @@
 package top.outlands.foundation.boot;
 
 import java.io.File;
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.net.MalformedURLException;
@@ -27,7 +28,7 @@ import java.util.jar.Manifest;
  */
 
 @SuppressWarnings("deprecation")
-public final class ClassPathIndex {
+public final class ClassPathIndex implements Closeable {
 
     /** Returned by {@link #lookup(String)} when the caller has to use the regular findResource lookup. */
     public static final Object UNKNOWN = new Object();
@@ -45,10 +46,13 @@ public final class ClassPathIndex {
     private final List<Source> sources = new ArrayList<>();
     /** Classpath positions of each package directory, ascending. */
     private final Map<String, int[]> packages = new HashMap<>();
+    /** Directories are mutable: probe them at their original positions without scanning their trees. */
+    private int[] directories = NO_POSITIONS;
     /** URLs already placed, so a Class-Path entry is used once. */
     private final Set<String> placed = new HashSet<>();
     /** First position whose contribution is unknown; MAX_VALUE while the whole order is known. */
     private int barrier = Integer.MAX_VALUE;
+    private boolean closed;
     /** Where the archives come from; the class loader shares one set for the whole process. */
     private final ArchiveSet archives;
 
@@ -71,6 +75,7 @@ public final class ClassPathIndex {
             return;
         }
         synchronized (this) {
+            if (closed) return;
             addLocked(url);
         }
     }
@@ -87,22 +92,18 @@ public final class ClassPathIndex {
      * @return the URL findResource would return, null if it would return null, or {@link #UNKNOWN}
      */
     public synchronized Object lookup(String path) {
-        if (barrier == 0 || !isPlain(path)) {
-            // the JDK percent-encodes the URL; not worth reproducing for class files
-            return UNKNOWN;
-        }
-        final int slash = path.lastIndexOf('/');
-        final int[] positions = packages.getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
-        for (int position : positions) {
-            if (position >= barrier) {
-                return UNKNOWN;
-            }
-            final URL url = sources.get(position).find(path);
-            if (url != null) {
-                return url;
-            }
-        }
-        return barrier == Integer.MAX_VALUE ? null : UNKNOWN;
+        return search(path, Source::find);
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        // The ArchiveSet owns the JarFiles and may serve other loaders.
+        sources.clear();
+        packages.clear();
+        directories = NO_POSITIONS;
+        placed.clear();
     }
 
     /**
@@ -113,18 +114,38 @@ public final class ClassPathIndex {
      *         {@code findResource(path)}
      */
     public synchronized Object read(String path) throws IOException {
+        return search(path, Source::read);
+    }
+
+    @FunctionalInterface
+    private interface Probe<E extends Exception> {
+        Object at(Source source, String path) throws E;
+    }
+
+    private <E extends Exception> Object search(String path, Probe<E> probe) throws E {
+        if (closed) return UNKNOWN;
         if (barrier == 0 || !isPlain(path)) {
+            // the JDK percent-encodes the URL; not worth reproducing for class files
             return UNKNOWN;
         }
         final int slash = path.lastIndexOf('/');
         final int[] positions = packages.getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
-        for (int position : positions) {
+        int packageIndex = 0;
+        int directoryIndex = 0;
+        while (packageIndex < positions.length || directoryIndex < directories.length) {
+            final int position;
+            if (directoryIndex < directories.length
+                    && (packageIndex == positions.length || directories[directoryIndex] < positions[packageIndex])) {
+                position = directories[directoryIndex++];
+            } else {
+                position = positions[packageIndex++];
+            }
             if (position >= barrier) {
                 return UNKNOWN;
             }
-            final byte[] bytes = sources.get(position).read(path);
-            if (bytes != null) {
-                return bytes;
+            final Object result = probe.at(sources.get(position), path);
+            if (result != null) {
+                return result;
             }
         }
         return barrier == Integer.MAX_VALUE ? null : UNKNOWN;
@@ -161,7 +182,12 @@ public final class ClassPathIndex {
     }
 
     private void indexPackages(Source source, int position) {
-        for (String packagePath : packagesOf(source)) {
+        if (source instanceof DirSource) {
+            directories = Arrays.copyOf(directories, directories.length + 1);
+            directories[directories.length - 1] = position;
+            return;
+        }
+        for (String packagePath : ((JarSource) source).packages()) {
             final int[] old = packages.getOrDefault(packagePath, NO_POSITIONS);
             final int[] updated = Arrays.copyOf(old, old.length + 1);
             updated[old.length] = position;
@@ -237,13 +263,6 @@ public final class ClassPathIndex {
         return urls.toArray(NO_URLS);
     }
 
-    private static List<String> packagesOf(Source source) {
-        if (source instanceof DirSource dirSource) {
-            return dirSource.packages();
-        }
-        return ((JarSource) source).packages();
-    }
-
     private record DirSource(URL base, File dir) implements Source {
 
         @Override
@@ -264,33 +283,6 @@ public final class ClassPathIndex {
             return file.isFile() ? Files.readAllBytes(file.toPath()) : null;
         }
 
-        /** Directories that contain files, which is what a package lookup can ask for. */
-        private List<String> packages() {
-            final List<String> result = new ArrayList<>();
-            collect(dir, "", result, 0);
-            return result;
-        }
-
-        private static void collect(File current, String path, List<String> result, int depth) {
-            if (depth > 64) {
-                return; // symbolic link loop
-            }
-            final File[] children = current.listFiles();
-            if (children == null) {
-                return;
-            }
-            boolean hasFiles = false;
-            for (File child : children) {
-                if (child.isDirectory()) {
-                    collect(child, path + child.getName() + '/', result, depth + 1);
-                } else {
-                    hasFiles = true;
-                }
-            }
-            if (hasFiles) {
-                result.add(path);
-            }
-        }
     }
 
     /**
@@ -344,6 +336,11 @@ public final class ClassPathIndex {
 
     /** Whether the JDK builds the resource URL from the path unchanged, so the indexed URL is identical. */
     private static boolean isPlain(String path) {
+        // Let URLClassLoader perform its canonical-path checks for directory traversal/absolute paths.
+        if (path.startsWith("/") || path.equals(".") || path.equals("..")
+                || path.startsWith("./") || path.startsWith("../")
+                || path.contains("/./") || path.contains("/../")
+                || path.endsWith("/.") || path.endsWith("/..")) return false;
         for (int i = 0; i < path.length(); i++) {
             final char c = path.charAt(i);
             final boolean plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
