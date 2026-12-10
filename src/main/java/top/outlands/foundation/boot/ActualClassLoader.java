@@ -58,7 +58,7 @@ public class ActualClassLoader extends URLClassLoader {
     private final Map<String, byte[]> resourceCache = new ConcurrentHashMap<>(1024);
     private final Set<String> negativeResourceCache = ConcurrentHashMap.newKeySet();
 
-    /** Answers class file lookups; other resources keep using {@link #findResource(String)}. */
+    /** Answers classpath lookups from the index; anything it cannot answer keeps using {@link #findResource(String)}. */
     private final ClassPathIndex classPathIndex;
 
     private final ThreadLocal<byte[]> loadBuffer = new ThreadLocal<>();
@@ -489,8 +489,31 @@ public class ActualClassLoader extends URLClassLoader {
      * @return the URL of the file, or null if no classpath entry has it
      */
     protected URL findClassFile(String path) {
-        final Object indexed = classPathIndex.lookup(path);
+        final Object indexed = lookupIndexed(path);
         return indexed == ClassPathIndex.UNKNOWN ? findResource(path) : (URL) indexed;
+    }
+
+    /**
+     * Asks the class path index for a path of any kind, which is what a caller outside the class loader has to use
+     * to reach it: the index knows the same search order as {@link #findResource(String)} without walking every
+     * entry.
+     *
+     * @param path a resource path such as {@code assets/example/models/item.json}
+     * @return the URL findResource would return, null when no classpath entry has the path, or
+     *         {@link ClassPathIndex#UNKNOWN} when the index cannot answer and the caller has to use findResource
+     */
+    public Object lookupIndexed(String path) {
+        return classPathIndex.lookup(path);
+    }
+
+    /**
+     * Reads a path of any kind from the entry {@link #lookupIndexed(String)} would have found.
+     *
+     * @return the bytes, null when no classpath entry has the path, or {@link ClassPathIndex#UNKNOWN} when the index
+     *         cannot answer
+     */
+    public Object readIndexed(String path) throws IOException {
+        return classPathIndex.read(path);
     }
 
     protected byte[] readFully(InputStream stream) throws IOException {

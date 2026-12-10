@@ -4,10 +4,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import top.outlands.foundation.boot.ActualClassLoader;
 import top.outlands.foundation.boot.ClassPathIndex;
+import top.outlands.foundation.boot.ClassPathSource;
 
 import java.io.IOException;
+import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +19,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -185,6 +191,174 @@ class ClassPathIndexTest {
                 assertEquals("payload", new String(stream.readAllBytes(), StandardCharsets.UTF_8));
             }
             assertNull(loader.findResource("assets/missing.txt"));
+            assertEquals(
+                    loader.findResource("assets/data.txt").toExternalForm(),
+                    ((URL) loader.lookupIndexed("assets/data.txt")).toExternalForm(),
+                    "the index answers a resource of any kind, not just a class file");
+            assertNull(loader.lookupIndexed("assets/missing.txt"));
+            assertEquals("payload", text(loader.readIndexed("assets/data.txt")));
+        }
+    }
+
+    @Test
+    void aRegisteredSourceIsIndexedAndLaterJarsStayIndexed(@TempDir Path dir) throws Exception {
+        JarBuilder.first(dir, "first.jar").entry("one/A.class", "A1").build();
+        JarBuilder.first(dir, "later.jar").entry("three/C.class", "from-later").entry("four/D.class", "from-later").build();
+        URL nested = nestedUrl();
+        ClassPathIndex.registerSourceFactory("mem", url -> new MapSource(url,
+                Map.of("two/B.class", "from-nested", "three/C.class", "from-nested"), true));
+        try {
+            ClassPathIndex index = new ClassPathIndex(new URL[] {
+                    dir.resolve("first.jar").toUri().toURL(), nested, dir.resolve("later.jar").toUri().toURL()});
+
+            assertEquals(-1, index.unknownFrom(), "a protocol somebody can open is not a barrier");
+            assertEquals("from-nested", text(index.read("two/B.class")));
+            assertEquals("A1", text(index.read("one/A.class")));
+            assertEquals("from-nested", text(index.read("three/C.class")), "the first entry on the classpath that has it wins");
+            assertEquals("from-later", text(index.read("four/D.class")), "the jar after it is indexed too");
+            assertNull(index.lookup("one/Missing.class"));
+            assertNull(index.lookup("two/Missing.class"));
+            assertNull(index.lookup("four/Missing.class"));
+        } finally {
+            ClassPathIndex.unregisterSourceFactory("mem");
+        }
+    }
+
+    @Test
+    void aSourceThatCannotListIsProbedInItsPlace(@TempDir Path dir) throws Exception {
+        JarBuilder.first(dir, "first.jar").entry("one/A.class", "from-first").entry("two/B.class", "from-first").build();
+        JarBuilder.first(dir, "last.jar").entry("two/B.class", "from-last").entry("three/C.class", "from-last").build();
+        URL nested = nestedUrl();
+        ClassPathIndex.registerSourceFactory("mem", url -> new MapSource(url,
+                Map.of("two/B.class", "from-nested", "three/C.class", "from-nested"), false));
+        try {
+            ClassPathIndex index = new ClassPathIndex(new URL[] {
+                    dir.resolve("first.jar").toUri().toURL(), nested, dir.resolve("last.jar").toUri().toURL()});
+
+            assertEquals(-1, index.unknownFrom());
+            assertEquals("from-first", text(index.read("one/A.class")), "a package it does not list is still answered by the jar that has it");
+            assertEquals("from-first", text(index.read("two/B.class")), "the jar before it wins");
+            assertEquals("from-nested", text(index.read("three/C.class")), "it wins over the jar after it");
+            assertNull(index.lookup("one/Missing.class"));
+            assertNull(index.lookup("three/Missing.class"));
+            assertNull(index.lookup("four/Missing.class"));
+        } finally {
+            ClassPathIndex.unregisterSourceFactory("mem");
+        }
+    }
+
+    @Test
+    void aFactoryThatCannotOpenAnEntryStillMakesItABarrier(@TempDir Path dir) throws Exception {
+        JarBuilder.first(dir, "jar.jar").entry("one/A.class", "A1").build();
+        URL nested = nestedUrl();
+        ClassPathIndex.registerSourceFactory("mem", url -> null);
+        try {
+            ClassPathIndex index = new ClassPathIndex(new URL[] {nested, dir.resolve("jar.jar").toUri().toURL()});
+            assertSame(ClassPathIndex.UNKNOWN, index.lookup("one/A.class"));
+        } finally {
+            ClassPathIndex.unregisterSourceFactory("mem");
+        }
+    }
+
+    @Test
+    void lookupsRunWhileEntriesAreAdded(@TempDir Path dir) throws Exception {
+        int jars = 40;
+        URL[] urls = new URL[jars];
+        for (int i = 0; i < jars; i++) {
+            JarBuilder.first(dir, "j" + i + ".jar").entry("p" + i + "/C.class", "C" + i).entry("shared/S.class", "S" + i).build();
+            urls[i] = dir.resolve("j" + i + ".jar").toUri().toURL();
+        }
+        ClassPathIndex index = new ClassPathIndex(new URL[] {urls[0]});
+
+        var failures = new ConcurrentLinkedQueue<Throwable>();
+        var done = new CountDownLatch(8);
+        for (int t = 0; t < 8; t++) {
+            new Thread(() -> {
+                try {
+                    for (int round = 0; round < 2000; round++) {
+                        if (!(index.lookup("shared/S.class") instanceof URL)) {
+                            throw new AssertionError("shared/S.class is in every jar and must always be answered");
+                        }
+                        Object missing = index.lookup("p" + (round % jars) + "/Missing.class");
+                        if (missing != null && missing != ClassPathIndex.UNKNOWN) {
+                            throw new AssertionError("a class no jar has must stay missing: " + missing);
+                        }
+                        if (index.read("shared/S.class") == null) {
+                            throw new AssertionError("read has to agree with lookup");
+                        }
+                    }
+                } catch (Throwable failure) {
+                    failures.add(failure);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
+        for (int i = 1; i < jars; i++) {
+            index.add(urls[i]);
+        }
+        done.await();
+
+        assertTrue(failures.isEmpty(), () -> "a lookup must never see half an addition: " + failures);
+        for (int i = 0; i < jars; i++) {
+            assertEquals("C" + i, text(index.read("p" + i + "/C.class")));
+        }
+    }
+
+    /** A URL of a protocol the index cannot open, standing in for a jar inside another jar. */
+    private static URL nestedUrl() throws MalformedURLException {
+        return new URL("mem", "nested", -1, "/inner.jar", new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(URL url) {
+                throw new UnsupportedOperationException("the test never opens it");
+            }
+        });
+    }
+
+    private static String text(Object bytes) {
+        return new String((byte[]) bytes, StandardCharsets.UTF_8);
+    }
+
+    /** A source over a map of path to contents, which is what whoever owns a protocol answers with. */
+    private static final class MapSource implements ClassPathSource {
+        private final URL base;
+        private final Map<String, String> entries;
+        private final boolean lists;
+
+        MapSource(URL base, Map<String, String> entries, boolean lists) {
+            this.base = base;
+            this.entries = entries;
+            this.lists = lists;
+        }
+
+        @Override
+        public List<String> packages() {
+            if (!lists) {
+                return null;
+            }
+            return entries.keySet().stream()
+                    .map(path -> path.substring(0, path.lastIndexOf('/') + 1))
+                    .distinct()
+                    .toList();
+        }
+
+        @Override
+        public URL find(String path) {
+            return entries.containsKey(path) ? url(path) : null;
+        }
+
+        @Override
+        public byte[] read(String path) {
+            String content = entries.get(path);
+            return content == null ? null : content.getBytes(StandardCharsets.UTF_8);
+        }
+
+        private URL url(String path) {
+            try {
+                return new URL(base, path);
+            } catch (MalformedURLException e) {
+                throw new AssertionError(e);
+            }
         }
     }
 

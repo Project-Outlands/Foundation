@@ -12,9 +12,12 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringTokenizer;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -24,6 +27,9 @@ import java.util.jar.Manifest;
  * Maps a package directory to the classpath entries containing it, so finding a class file probes only
  * the jars that have the package instead of every classpath entry. Answers what
  * {@link java.net.URLClassLoader#findResource(String)} answers for a class file, or {@link #UNKNOWN}.
+ *
+ * <p>An entry whose protocol somebody registered a factory for is indexed through that factory; an entry the index
+ * cannot model at all makes everything after it unknown.
  */
 
 @SuppressWarnings("deprecation")
@@ -35,16 +41,31 @@ public final class ClassPathIndex {
     private static final int[] NO_POSITIONS = new int[0];
     private static final URL[] NO_URLS = new URL[0];
 
-    private sealed interface Source permits JarSource, DirSource {
+    private sealed interface Source permits JarSource, DirSource, ForeignSource {
         URL find(String path);
 
         /** @return the file contents, or null when this source has no such file */
         byte[] read(String path) throws IOException;
     }
 
+    /** Who can open a classpath entry the index cannot open itself, by URL protocol. */
+    private static final Map<String, Function<URL, ClassPathSource>> FACTORIES = new ConcurrentHashMap<>();
+
+    /**
+     * What a lookup reads: the sources, which packages they hold, the ones that have to be asked every time, and
+     * the position from which nothing is known. It is replaced as a whole whenever an entry is added, so a lookup
+     * takes no lock and never sees half of an addition.
+     */
+    private record State(List<Source> sources, Map<String, int[]> packages, int[] always, int barrier) {}
+
+    private volatile State state = new State(List.of(), Map.of(), NO_POSITIONS, Integer.MAX_VALUE);
+
+    // Everything below is only touched while an entry is being added, under the monitor.
     private final List<Source> sources = new ArrayList<>();
     /** Classpath positions of each package directory, ascending. */
     private final Map<String, int[]> packages = new HashMap<>();
+    /** Positions of the sources that cannot list what they hold, ascending; they are asked for every path. */
+    private final List<Integer> always = new ArrayList<>();
     /** URLs already placed, so a Class-Path entry is used once. */
     private final Set<String> placed = new HashSet<>();
     /** First position whose contribution is unknown; MAX_VALUE while the whole order is known. */
@@ -62,7 +83,25 @@ public final class ClassPathIndex {
             for (URL url : urls) {
                 addLocked(url);
             }
+            publish();
         }
+    }
+
+    /**
+     * Registers who can open classpath entries of {@code protocol}, so that they are indexed instead of making
+     * everything after them unknown. The factory is asked once per entry, when the entry is added; returning null
+     * means the entry cannot be opened after all, which is the same as having no factory.
+     *
+     * <p>Registration has to happen before the first entry of the protocol is added, which is why it is static:
+     * the class loader is built long before whoever owns the protocol gets a say.
+     */
+    public static void registerSourceFactory(String protocol, Function<URL, ClassPathSource> factory) {
+        FACTORIES.put(protocol.toLowerCase(Locale.ROOT), factory);
+    }
+
+    /** Removes a factory again; only a test that registered one needs this. */
+    public static void unregisterSourceFactory(String protocol) {
+        FACTORIES.remove(protocol.toLowerCase(Locale.ROOT));
     }
 
     /** Appends a classpath entry; duplicates are ignored. */
@@ -72,6 +111,7 @@ public final class ClassPathIndex {
         }
         synchronized (this) {
             addLocked(url);
+            publish();
         }
     }
 
@@ -79,25 +119,42 @@ public final class ClassPathIndex {
      * @return the first classpath position whose contribution the index cannot predict, or -1 when the whole order
      *         is known; a searcher past that position has to fall back to the regular resource lookup
      */
-    public synchronized int unknownFrom() {
+    public int unknownFrom() {
+        final int barrier = state.barrier();
         return barrier == Integer.MAX_VALUE ? -1 : barrier;
     }
 
     /**
      * @return the URL findResource would return, null if it would return null, or {@link #UNKNOWN}
      */
-    public synchronized Object lookup(String path) {
+    public Object lookup(String path) {
+        final State state = this.state;
+        final int barrier = state.barrier();
         if (barrier == 0 || !isPlain(path)) {
             // the JDK percent-encodes the URL; not worth reproducing for class files
             return UNKNOWN;
         }
         final int slash = path.lastIndexOf('/');
-        final int[] positions = packages.getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
-        for (int position : positions) {
+        final int[] positions = state.packages().getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
+        final int[] always = state.always();
+        int inPackages = 0;
+        int inAlways = 0;
+        while (true) {
+            final int fromPackages = inPackages < positions.length ? positions[inPackages] : Integer.MAX_VALUE;
+            final int fromAlways = inAlways < always.length ? always[inAlways] : Integer.MAX_VALUE;
+            final int position = Math.min(fromPackages, fromAlways);
+            if (position == Integer.MAX_VALUE) {
+                break;
+            }
             if (position >= barrier) {
                 return UNKNOWN;
             }
-            final URL url = sources.get(position).find(path);
+            if (position == fromPackages) {
+                inPackages++;
+            } else {
+                inAlways++;
+            }
+            final URL url = state.sources().get(position).find(path);
             if (url != null) {
                 return url;
             }
@@ -112,22 +169,47 @@ public final class ClassPathIndex {
      * @return the bytes, null when no entry has the file, or {@link #UNKNOWN} when the caller has to use
      *         {@code findResource(path)}
      */
-    public synchronized Object read(String path) throws IOException {
+    public Object read(String path) throws IOException {
+        final State state = this.state;
+        final int barrier = state.barrier();
         if (barrier == 0 || !isPlain(path)) {
             return UNKNOWN;
         }
         final int slash = path.lastIndexOf('/');
-        final int[] positions = packages.getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
-        for (int position : positions) {
+        final int[] positions = state.packages().getOrDefault(slash < 0 ? "" : path.substring(0, slash + 1), NO_POSITIONS);
+        final int[] always = state.always();
+        int inPackages = 0;
+        int inAlways = 0;
+        while (true) {
+            final int fromPackages = inPackages < positions.length ? positions[inPackages] : Integer.MAX_VALUE;
+            final int fromAlways = inAlways < always.length ? always[inAlways] : Integer.MAX_VALUE;
+            final int position = Math.min(fromPackages, fromAlways);
+            if (position == Integer.MAX_VALUE) {
+                break;
+            }
             if (position >= barrier) {
                 return UNKNOWN;
             }
-            final byte[] bytes = sources.get(position).read(path);
+            if (position == fromPackages) {
+                inPackages++;
+            } else {
+                inAlways++;
+            }
+            final byte[] bytes = state.sources().get(position).read(path);
             if (bytes != null) {
                 return bytes;
             }
         }
         return barrier == Integer.MAX_VALUE ? null : UNKNOWN;
+    }
+
+    /** Makes what was added visible to lookups, which read the previous state until this is done. */
+    private void publish() {
+        final int[] always = new int[this.always.size()];
+        for (int i = 0; i < always.length; i++) {
+            always[i] = this.always.get(i);
+        }
+        state = new State(List.copyOf(sources), Map.copyOf(packages), always, barrier);
     }
 
     private void addLocked(URL url) {
@@ -161,7 +243,13 @@ public final class ClassPathIndex {
     }
 
     private void indexPackages(Source source, int position) {
-        for (String packagePath : packagesOf(source)) {
+        final List<String> sourcePackages = packagesOf(source);
+        if (sourcePackages == null) {
+            // a source that cannot list what it holds is asked for every path, in its place on the classpath
+            always.add(position);
+            return;
+        }
+        for (String packagePath : sourcePackages) {
             final int[] old = packages.getOrDefault(packagePath, NO_POSITIONS);
             final int[] updated = Arrays.copyOf(old, old.length + 1);
             updated[old.length] = position;
@@ -176,7 +264,17 @@ public final class ClassPathIndex {
 
     private Source create(URL url) {
         if (!"file".equalsIgnoreCase(url.getProtocol())) {
-            return null;
+            final Function<URL, ClassPathSource> factory = FACTORIES.get(url.getProtocol().toLowerCase(Locale.ROOT));
+            if (factory == null) {
+                return null;
+            }
+            try {
+                final ClassPathSource source = factory.apply(url);
+                return source == null ? null : new ForeignSource(source);
+            } catch (RuntimeException e) {
+                // a classpath entry that cannot be indexed is not a reason to fail the launch; it is a barrier
+                return null;
+            }
         }
         final File file = toFile(url);
         if (file == null) {
@@ -241,7 +339,23 @@ public final class ClassPathIndex {
         if (source instanceof DirSource dirSource) {
             return dirSource.packages();
         }
+        if (source instanceof ForeignSource foreign) {
+            return foreign.source().packages();
+        }
         return ((JarSource) source).packages();
+    }
+
+    /** A classpath entry somebody else knows how to open. */
+    private record ForeignSource(ClassPathSource source) implements Source {
+        @Override
+        public URL find(String path) {
+            return source.find(path);
+        }
+
+        @Override
+        public byte[] read(String path) throws IOException {
+            return source.read(path);
+        }
     }
 
     private record DirSource(URL base, File dir) implements Source {
