@@ -236,7 +236,16 @@ public class ActualClassLoader extends URLClassLoader {
                         final JarEntry entry = jarFile.getJarEntry(fileName);
 
                         pkg = getDefinedPackage(packageName);
-                        getClassBytes(untransformedName);
+                        if (entry != null && jarInfo.signed()) {
+                            // The index reads a class file through a handle of its own, which leaves the entry of
+                            // this jar unverified, so the class would be defined unsigned. Reading it through this
+                            // jar verifies it, and those are the bytes the class is then made from.
+                            try (InputStream stream = jarFile.getInputStream(entry)) {
+                                resourceCache.put(cacheKey(untransformedName), readFully(stream));
+                            }
+                        } else {
+                            getClassBytes(untransformedName);
+                        }
                         signers = entry == null ? null : entry.getCodeSigners();
                         if (pkg == null) {
                             try {
@@ -440,7 +449,7 @@ public class ActualClassLoader extends URLClassLoader {
     }
 
     /** A jar of the classpath, with its manifest kept strongly referenced. */
-    private record JarInfo(JarFile jarFile, Manifest manifest, URL jarUrl) {
+    private record JarInfo(JarFile jarFile, Manifest manifest, URL jarUrl, boolean signed) {
     }
 
     /**
@@ -475,7 +484,7 @@ public class ActualClassLoader extends URLClassLoader {
                 return null;
             }
             final JarFile jarFile = jarConnection.getJarFile();
-            loaded = new JarInfo(jarFile, jarFile.getManifest(), jarConnection.getJarFileURL());
+            loaded = new JarInfo(jarFile, jarFile.getManifest(), jarConnection.getJarFileURL(), hasSignatures(jarFile));
         } catch (IOException | RuntimeException e) {
             LOGGER.debug("Could not read the jar of {}", classFile, e);
             return null;
@@ -597,6 +606,18 @@ public class ActualClassLoader extends URLClassLoader {
      */
     private static String cacheKey(String name) {
         return name.indexOf('/') < 0 ? name : name.replace('/', '.');
+    }
+
+    /**
+     * @return whether the jar holds a signature file, the way the JDK decides that a jar is signed. A signed entry
+     *         only carries its signers once it has been read through the jar, which is what {@link #findClass} has
+     *         to know before it reads one.
+     */
+    private static boolean hasSignatures(JarFile jarFile) {
+        return jarFile.stream().anyMatch(entry -> {
+            final String name = entry.getName().toUpperCase(Locale.ENGLISH);
+            return name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC");
+        });
     }
 
     public byte[] getClassBytes(String name) throws IOException {
