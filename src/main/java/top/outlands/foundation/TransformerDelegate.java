@@ -127,6 +127,7 @@ public class TransformerDelegate {
     public static void registerTransformer(IClassTransformer transformer) {
         LOGGER.debug("Registering transformer instance: {}", transformer.getClass().getName());
         transformers.add(transformer);
+        transformers.sort(Comparator.comparingInt(IClassTransformer::getPriority));
     }
 
     /**
