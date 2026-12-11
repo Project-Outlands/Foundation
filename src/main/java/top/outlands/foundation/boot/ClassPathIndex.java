@@ -12,12 +12,9 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringTokenizer;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -28,8 +25,8 @@ import java.util.jar.Manifest;
  * the jars that have the package instead of every classpath entry. Answers what
  * {@link java.net.URLClassLoader#findResource(String)} answers for a class file, or {@link #UNKNOWN}.
  *
- * <p>An entry whose protocol somebody registered a factory for is indexed through that factory; an entry the index
- * cannot model at all makes everything after it unknown.
+ * <p>Only {@code file:} entries are modelled. An entry of any other protocol makes everything after it unknown, which
+ * is logged when it is added: past that point a lookup gets no answer from the index and walks the class path.
  */
 
 @SuppressWarnings("deprecation")
@@ -41,15 +38,12 @@ public final class ClassPathIndex {
     private static final int[] NO_POSITIONS = new int[0];
     private static final URL[] NO_URLS = new URL[0];
 
-    private sealed interface Source permits JarSource, DirSource, ForeignSource {
+    private sealed interface Source permits JarSource, DirSource {
         URL find(String path);
 
         /** @return the file contents, or null when this source has no such file */
         byte[] read(String path) throws IOException;
     }
-
-    /** Who can open a classpath entry the index cannot open itself, by URL protocol. */
-    private static final Map<String, Function<URL, ClassPathSource>> FACTORIES = new ConcurrentHashMap<>();
 
     /**
      * What a lookup reads: the sources, which packages they hold, the ones that have to be asked every time, and
@@ -85,23 +79,6 @@ public final class ClassPathIndex {
             }
             publish();
         }
-    }
-
-    /**
-     * Registers who can open classpath entries of {@code protocol}, so that they are indexed instead of making
-     * everything after them unknown. The factory is asked once per entry, when the entry is added; returning null
-     * means the entry cannot be opened after all, which is the same as having no factory.
-     *
-     * <p>Registration has to happen before the first entry of the protocol is added, which is why it is static:
-     * the class loader is built long before whoever owns the protocol gets a say.
-     */
-    public static void registerSourceFactory(String protocol, Function<URL, ClassPathSource> factory) {
-        FACTORIES.put(protocol.toLowerCase(Locale.ROOT), factory);
-    }
-
-    /** Removes a factory again; only a test that registered one needs this. */
-    public static void unregisterSourceFactory(String protocol) {
-        FACTORIES.remove(protocol.toLowerCase(Locale.ROOT));
     }
 
     /** Appends a classpath entry; duplicates are ignored. */
@@ -228,6 +205,8 @@ public final class ClassPathIndex {
             if (source == null) {
                 if (isUnknown(current)) {
                     barrier = sources.size();
+                    Foundation.LOGGER.warn("The class path index cannot model {} (position {}); every lookup that gets"
+                            + " past it walks the class path instead", current, barrier);
                     return;
                 }
                 continue;
@@ -264,17 +243,7 @@ public final class ClassPathIndex {
 
     private Source create(URL url) {
         if (!"file".equalsIgnoreCase(url.getProtocol())) {
-            final Function<URL, ClassPathSource> factory = FACTORIES.get(url.getProtocol().toLowerCase(Locale.ROOT));
-            if (factory == null) {
-                return null;
-            }
-            try {
-                final ClassPathSource source = factory.apply(url);
-                return source == null ? null : new ForeignSource(source);
-            } catch (RuntimeException e) {
-                // a classpath entry that cannot be indexed is not a reason to fail the launch; it is a barrier
-                return null;
-            }
+            return null;
         }
         final File file = toFile(url);
         if (file == null) {
@@ -339,23 +308,7 @@ public final class ClassPathIndex {
         if (source instanceof DirSource dirSource) {
             return dirSource.packages();
         }
-        if (source instanceof ForeignSource foreign) {
-            return foreign.source().packages();
-        }
         return ((JarSource) source).packages();
-    }
-
-    /** A classpath entry somebody else knows how to open. */
-    private record ForeignSource(ClassPathSource source) implements Source {
-        @Override
-        public URL find(String path) {
-            return source.find(path);
-        }
-
-        @Override
-        public byte[] read(String path) throws IOException {
-            return source.read(path);
-        }
     }
 
     private record DirSource(URL base, File dir) implements Source {
