@@ -31,6 +31,9 @@ public class TransformerDelegate {
 
     private static final boolean DEBUG_TRANSFORMER = Boolean.parseBoolean(System.getProperty("foundation.debug_transformer", "false"));
 
+    /** Asked, latest registration first, only when a transformer throws. */
+    private static final List<TransformerInfoProvider> infoProviders = new CopyOnWriteArrayList<>();
+
     /**
      * @return list of transformers.
      */
@@ -161,6 +164,73 @@ public class TransformerDelegate {
     }
 
     /**
+     * Registers a provider of transformer descriptions. The latest registration is asked first, and providers are
+     * asked only when a transformer throws.
+     */
+    public static void registerInfoProvider(TransformerInfoProvider provider) {
+        infoProviders.addFirst(provider);
+    }
+
+    /**
+     * @return what to blame for {@code transformer}, or null when no provider knows it
+     */
+    public static String describe(IClassTransformer transformer) {
+        for (TransformerInfoProvider provider : infoProviders) {
+            String info;
+            try {
+                info = provider.describe(transformer);
+            } catch (Throwable t) {
+                // A provider that fails must not replace what the transformer threw.
+                LOGGER.debug("Transformer info provider {} failed for {}", provider, transformer, t);
+                continue;
+            }
+            if (info != null) {
+                return info;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @return what to blame for {@code transformer}, or null when no provider knows it
+     */
+    public static String describe(IExplicitTransformer transformer) {
+        for (TransformerInfoProvider provider : infoProviders) {
+            String info;
+            try {
+                info = provider.describe(transformer);
+            } catch (Throwable t) {
+                // A provider that fails must not replace what the transformer threw.
+                LOGGER.debug("Transformer info provider {} failed for {}", provider, transformer, t);
+                continue;
+            }
+            if (info != null) {
+                return info;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * What to throw for a transformer that failed while transforming {@code transformedName}: a
+     * {@link TransformerFailure} naming the transformer when a provider knows it, the throwable itself otherwise.
+     */
+    public static RuntimeException transformerFailed(Object transformer, String transformedName, Throwable cause) {
+        String info = transformer instanceof IClassTransformer regular ? describe(regular)
+            : transformer instanceof IExplicitTransformer explicit ? describe(explicit)
+            : null;
+        if (info == null) {
+            return TransformerDelegate.<RuntimeException>rethrow(cause);
+        }
+        return new TransformerFailure(transformer, info, transformedName, cause);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException rethrow(Throwable cause) throws E {
+        throw (E) cause;
+    }
+
+    /**
      * A {@link ClassHierarchyResolver} that make {@link ClassFile#verify} works with notch names
      */
     private static ClassHierarchyResolver newRemappingHierarchyResolver() {
@@ -211,7 +281,11 @@ public class TransformerDelegate {
                 byte[] before;
                 for (final IClassTransformer transformer : transformers) {
                     before = basicClass;
-                    basicClass = transformer.transform(name, transformedName, basicClass);
+                    try {
+                        basicClass = transformer.transform(name, transformedName, basicClass);
+                    } catch (Throwable t) {
+                        throw transformerFailed(transformer, transformedName, t);
+                    }
                     if (basicClass != before && basicClass != null) {
                         try {
                             final List<VerifyError> errors = verifier.verify(basicClass);
@@ -231,7 +305,11 @@ public class TransformerDelegate {
         } else {
             holder.runTransformersFunction = (name, transformedName, basicClass) -> {
                 for (final IClassTransformer transformer : transformers) {
-                    basicClass = transformer.transform(name, transformedName, basicClass);
+                    try {
+                        basicClass = transformer.transform(name, transformedName, basicClass);
+                    } catch (Throwable t) {
+                        throw transformerFailed(transformer, transformedName, t);
+                    }
                 }
                 return basicClass;
             };
@@ -245,7 +323,11 @@ public class TransformerDelegate {
                         while (!queue.isEmpty()) {
                             IExplicitTransformer transformer = queue.poll();
                             byte[] before = basicClass;
-                            basicClass = transformer.transform(basicClass); // We are not doing hotswap, so classes only loaded once. Let's free their memory
+                            try {
+                                basicClass = transformer.transform(basicClass); // We are not doing hotswap, so classes only loaded once. Let's free their memory
+                            } catch (Throwable t) {
+                                throw transformerFailed(transformer, name, t);
+                            }
                             if (basicClass != before && basicClass != null) {
                                 LOGGER.debug("Class {} has been modified by explicit transformer {}", name, transformer);
                             }
@@ -261,7 +343,12 @@ public class TransformerDelegate {
                     PriorityQueue<IExplicitTransformer> queue = explicitTransformers.get(name);
                     if (queue != null) {
                         while (!queue.isEmpty()) {
-                            basicClass = queue.poll().transform(basicClass); // We are not doing hotswap, so classes only loaded once. Let's free their memory
+                            IExplicitTransformer transformer = queue.poll();
+                            try {
+                                basicClass = transformer.transform(basicClass); // We are not doing hotswap, so classes only loaded once. Let's free their memory
+                            } catch (Throwable t) {
+                                throw transformerFailed(transformer, name, t);
+                            }
                         }
                         explicitTransformers.remove(name); // GC
                     }
